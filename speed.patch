@@ -1,0 +1,229 @@
+diff --git a/include/smg/Settings.hpp b/include/smg/Settings.hpp
+index 921dbc8..8eb2d03 100644
+--- a/include/smg/Settings.hpp
++++ b/include/smg/Settings.hpp
+@@ -71,6 +71,13 @@ struct Settings {
+     bool devWarp = false;
+     float devWarpTo[3] = {};
+     int devWarpSeconds = 2;
++    // Speed switches, so a console can compare them without a rebuild.
++    // perf.overlap=1: the GPU starts on each part of a frame as it is split off, not at the frame's end.
++    bool perfOverlap = true;
++    // perf.split=1: with overlap on, long runs of draws are split too, so the GPU has work early.
++    bool perfSplit = true;
++    // perf.effects=0: the game's bloom, depth of field and screen blur are left out.
++    bool perfEffects = false;
+     static constexpr int MinSpeed = 25, MaxSpeed = 300, SpeedStep = 25;
+ };
+ bool operator==(const Settings& a, const Settings& b);
+diff --git a/source/compat/GxRender.cpp b/source/compat/GxRender.cpp
+index 6576d5e..8424819 100644
+--- a/source/compat/GxRender.cpp
++++ b/source/compat/GxRender.cpp
+@@ -40,6 +40,9 @@ extern "C" void smgCpuWaits(unsigned long long* game, unsigned long long* others
+ extern "C" unsigned smgFifoWrites;       // source/compat/GxFifo.cpp
+ extern "C" int smgDevGxDump();           // source/compat/Kpad.cpp
+ extern "C" int smgDevGxNull();
++extern "C" int smgPerfOverlap();
++extern "C" int smgPerfSplit();
++extern "C" int smgPerfEffects();
+ extern "C" int smgDevGxTiming();
+ extern "C" int smgDevGxCheck();
+ extern "C" int smgDevGxNoRaw();
+@@ -89,8 +92,17 @@ constexpr u32 DisplayTransferFlags = GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_
+ // The target's rows of 8x8 tiles (240 RGBA8 pixels wide) into a 256-wide texture's, in the transfer's 16-byte units.
+ constexpr u32 TargetTileRow = 240 * 8 * 4, ScratchTileRow = 256 * 8 * 4;
+ 
++// citro3d's frame queue, the first member of its context (its internal.h). C3D_FrameBegin stops it and C3D_FrameEnd alone
++// starts it, so the parts of a frame split off at its EFB copies would wait for the whole frame to be built.
++extern "C" char __C3D_Context[];
++gxCmdQueue_s& frameQueue() { return *reinterpret_cast<gxCmdQueue_s*>(__C3D_Context); }
++
+ bool sCopiesStayOnGpu = false;
+ bool sStepTiming = false;  // dev.gx_timing, read when the renderer is made
++bool sOverlap = true, sSplitLongRuns = true;  // perf.overlap and perf.split, read with it
++// perf.split: draws between extra splits, the most made per command list, and the queue length (of 32, memory fills
++// included) beyond which none are, so that the EFB copies keep their room.
++constexpr u32 DrawsPerSplit = 64, SplitsPerList = 6, SplitQueueLimit = 16;
+ 
+ // GameSystem::frameLoop's phases (smgFramePhase), timed on the game's thread and read by the perf line on the renderer's:
+ // drawing, the logic step, animation, waiting for the GPU's draw done (endFrame), the retrace wait.
+@@ -164,7 +176,11 @@ constexpr PaletteTexels sPaletteTexels;
+ }
+ 
+ struct Renderer {
+-    Renderer() { sStepTiming = smgDevGxTiming() != 0; }
++    Renderer() {
++        sStepTiming = smgDevGxTiming() != 0;
++        sOverlap = smgPerfOverlap() != 0;
++        sSplitLongRuns = sOverlap && smgPerfSplit() != 0;
++    }
+     bool ready = false, inFrame = false, clearPending = true;
+     u32 clearColor = 0x000000FF, clearDepth = 0;
+     C3D_RenderTarget* target = nullptr;
+@@ -788,6 +804,37 @@ struct Renderer {
+         retired.clear();
+     }
+ 
++    // The frame's parts so far go to the GPU now, not at the frame's end: a real 3DS's GPU otherwise sat idle while each
++    // frame was built, a third of the castle's frame time.
++    u32 drawsSinceSplit = 0, extraSplits = 0;
++    void runSplit() {
++        flushVertices();
++        C3D_FrameSplit(GX_CMDLIST_FLUSH);
++        if (sOverlap) gxCmdQueueRun(&frameQueue());
++        drawsSinceSplit = 0;
++    }
++    // Called between draws. citro3d flushes the framebuffer at a split only if it drew since the last one, so the draw
++    // after this one goes through citro3d (pend).
++    void maybeSplit() {
++        if (!sSplitLongRuns || !inFrame || ++drawsSinceSplit < DrawsPerSplit || extraSplits >= SplitsPerList ||
++            frameQueue().numEntries >= SplitQueueLimit) return;
++        ++queuedCommands, ++extraSplits;
++        runSplit();
++        pend(PendingList);
++    }
++    // C3D_FrameEnd with the queue idle and stopped, as C3D_FrameBegin left it: a queue still running could finish the display
++    // transfer before C3D_FrameEnd marks the frame to be shown, and the frame would never show.
++    void endFrame() {
++        if (sOverlap) {
++            const u64 start = svcGetSystemTick();
++            gxCmdQueueWait(&frameQueue(), -1);
++            gxCmdQueueStop(&frameQueue());
++            perf.syncTicks += svcGetSystemTick() - start;
++        }
++        drawsSinceSplit = extraSplits = 0;
++        C3D_FrameEnd(GX_CMDLIST_FLUSH);
++    }
++
+     // Ends the frame drawn so far without showing it; resume() begins again on the same target once the GPU is done, so
+     // the vertex buffer can start over. Inside a frame citro3d's "sync" transfers only queue: readbacks go between.
+     void pause() {
+@@ -796,7 +843,7 @@ struct Renderer {
+         flushVertices();
+         C3D_RenderTargetDetachOutput(target);
+         fogOff();
+-        C3D_FrameEnd(GX_CMDLIST_FLUSH);
++        endFrame();
+     }
+     void resume() {
+         const GxZoneScope zone(ZonePause);
+@@ -2336,6 +2383,9 @@ struct Renderer {
+             phases[p] = phaseFrames ? sPhaseTicks[p].exchange(0, std::memory_order_relaxed) * 1000.0 / SYSCLOCK_ARM11 / phaseFrames : 0;
+         GxThreadClock& clock = gxThreadClock();
+         const double tick = 1000.0 / SYSCLOCK_ARM11 / n;
++        // On the bottom screen (stdout), so a console's numbers can be read without a debugger.
++        std::printf("\x1b[1;1H%5.1f fps %6.1f ms  GPU wait %5.1f ms \n ov=%d split=%d fx=%d\n", n * 1000.0 / ms, ms / n,
++                    perf.syncTicks * tick, int(sOverlap), int(sSplitLongRuns), smgPerfEffects());
+         // t= is the emulated clock (drives time their actions by it when Azahar runs faster than real time).
+         std::fprintf(stderr, "gx perf: t=%.0f, %lu frames, %.1f ms/frame (%.1f fps, %.2f logic steps each); per logic step: game thread draw %.1f, "
+                      "logic %.1f, animation %.1f, waiting for the GPU %.1f, retrace wait %.1f; per frame: GX stream read %s %.1f ms (%.1f of it waiting "
+@@ -2608,7 +2658,7 @@ struct Renderer {
+         roomFor(18);
+         // Queued behind the draws so far, as the pass is behind it. Split here with the flush: C3D_SyncTextureCopy's split
+         // leaves its part of the command list in the CPU's cache, and a real GPU then read stale words and froze.
+-        C3D_FrameSplit(GX_CMDLIST_FLUSH);
++        runSplit();
+         // Only the target's tile rows (8 screen columns each) the copy samples, a column either side for the filter.
+         const float left = float(copy.x) * 400.0f / frame.width, right = float(copy.x + copy.width) * 400.0f / frame.width;
+         // Never none: a transfer of no bytes freezes a real 3DS.
+@@ -2969,8 +3019,7 @@ struct Renderer {
+         if (!p.texels) stop("copying a depth tile with no memory to copy it into");
+         roomInQueue(2);
+         flushBatch();
+-        flushVertices();
+-        C3D_FrameSplit(GX_CMDLIST_FLUSH);
++        runSplit();
+         GX_TextureCopy(static_cast<u32*>(target->frameBuf.depthBuf) + tile * 64, GX_BUFFER_DIM(256 / 16, 0), p.texels, GX_BUFFER_DIM(256 / 16, 0), 256,
+                        GX_TRANSFER_RAW_COPY(1));
+         p.tile = tile, p.begun = framesBegun, p.frame = framesShown;
+@@ -3001,7 +3050,7 @@ struct Renderer {
+         if (dumping) std::fprintf(stderr, "gx dump: frame ends after %u draws\n", dumpIndex), dumping = false;
+         flushVertices();
+         fogOff();
+-        C3D_FrameEnd(GX_CMDLIST_FLUSH);
++        endFrame();
+         inFrame = false;
+         if (smgAvSyncFramePending.exchange(false))
+             std::fprintf(stderr, "av sync: the marked frame goes out %.1f ms after the mark\n",
+@@ -3040,6 +3089,7 @@ void gxRenderPrimitive(const GxCommandProcessor& gpu, std::uint8_t kind, std::ui
+     const GxZoneScope zone(ZonePrimitive);
+     const Timed timed(gpu.displayListDepth ? 4 : 0);
+     if (gpu.displayListDepth) renderer().perf.listVertices += count, renderer().perf.refusedVertices[renderer().listRefusal] += count;
++    renderer().maybeSplit();
+     renderer().draw(gpu, kind, format, count, vertices);
+ }
+ 
+@@ -3055,6 +3105,7 @@ bool gxRenderDisplayList(const GxCommandProcessor& gpu, std::uint32_t address, s
+     if (null) return true;
+     const PortMemory memory;
+     const Timed timed(1);
++    renderer().maybeSplit();
+     return renderer().displayList(gpu, address, size);
+ }
+ 
+diff --git a/source/compat/Kpad.cpp b/source/compat/Kpad.cpp
+index aea4b20..6f3b3bc 100644
+--- a/source/compat/Kpad.cpp
++++ b/source/compat/Kpad.cpp
+@@ -70,6 +70,9 @@ void KPADSetDistParam(s32 channel, f32 playRadius, f32 sensitivity) {
+ BOOL smgDevSkipStory() { return input().settings().devSkipStory; }
+ // Development only (dev.gx_dump=1): the renderer lists a frame's draws now and then (source/compat/GxRender.cpp).
+ BOOL smgDevGxDump() { return input().settings().devGxDump; }
++BOOL smgPerfOverlap() { return input().settings().perfOverlap; }
++BOOL smgPerfSplit() { return input().settings().perfSplit; }
++BOOL smgPerfEffects() { return input().settings().perfEffects; }
+ BOOL smgDevGxNull() { return input().settings().devGxNull; }
+ BOOL smgDevGxTiming() { return input().settings().devGxTiming; }
+ BOOL smgDevGxCheck() { return input().settings().devGxCheck; }
+diff --git a/source/core/Settings.cpp b/source/core/Settings.cpp
+index 505133b..6435d8a 100644
+--- a/source/core/Settings.cpp
++++ b/source/core/Settings.cpp
+@@ -90,6 +90,7 @@ Bindings defaultBindings() {
+ bool operator==(const Settings& a, const Settings& b) {
+     return a.pointer == b.pointer && a.bindings == b.bindings && a.motionSpeed == b.motionSpeed &&
+            a.stickSpeed == b.stickSpeed && a.invertX == b.invertX && a.invertY == b.invertY &&
++           a.perfOverlap == b.perfOverlap && a.perfSplit == b.perfSplit && a.perfEffects == b.perfEffects &&
+            a.previewGalaxy == b.previewGalaxy && a.previewScenario == b.previewScenario && a.devSkipStory == b.devSkipStory &&
+            a.devGxDump == b.devGxDump && a.devGxNull == b.devGxNull && a.devGxTiming == b.devGxTiming &&
+            a.devGxCheck == b.devGxCheck && a.devGxInline == b.devGxInline && a.devDrawEvery == b.devDrawEvery && a.devGxNoRaw == b.devGxNoRaw && a.devGxMips == b.devGxMips &&
+@@ -117,6 +118,9 @@ Settings parseSettings(const std::string& text, Settings base) {
+             parseSpeed(value, settings.stickSpeed);
+         } else if (key == "invert_x" || key == "invert_y") {
+             if (value == "0" || value == "1") (key == "invert_x" ? settings.invertX : settings.invertY) = value == "1";
++        } else if (key == "perf.overlap" || key == "perf.split" || key == "perf.effects") {
++            if (value == "0" || value == "1")
++                (key == "perf.overlap" ? settings.perfOverlap : key == "perf.split" ? settings.perfSplit : settings.perfEffects) = value == "1";
+         } else if (key == "preview") {
+             parseGalaxyNumber(value, 1, settings.previewGalaxy, settings.previewScenario);
+         } else if (key == "dev.start") {
+@@ -167,6 +171,9 @@ std::string formatSettings(const Settings& settings) {
+     for (unsigned action = 0; action < ActionCount; ++action)
+         text += "bind." + std::string(actionNames[action]) + "=" + formatKeys(settings.bindings[action]) + "\n";
+     text += "preview=" + settings.previewGalaxy + " " + std::to_string(settings.previewScenario) + "\n";
++    if (!settings.perfOverlap) text += "perf.overlap=0\n";  // written only when not the default
++    if (!settings.perfSplit) text += "perf.split=0\n";
++    if (settings.perfEffects) text += "perf.effects=1\n";
+     if (settings.devSkipStory) text += "dev.skip_story=1\n";  // written only when on: players never see them
+     if (settings.devGxDump) text += "dev.gx_dump=1\n";
+     if (settings.devGxNull) text += "dev.gx_null=1\n";
+diff --git a/tools/prepare-petari.py b/tools/prepare-petari.py
+index 23fdf91..6e6e375 100644
+--- a/tools/prepare-petari.py
++++ b/tools/prepare-petari.py
+@@ -2999,6 +2999,14 @@ adapt("src/Game/Screen/ImageEffectLocalUtil.cpp", "Game/Screen/ImageEffectLocalU
+      "void ImageEffectLocalUtil::capture(JUTTexture* pTexture, s32 divisions, s32 tile, GXTexFmt format, bool clear, u8 filter) {\n"
+      "    if (divisions == 0) {\n        pTexture->capture(0, 0, format, clear, filter);\n        return;\n    }\n", 1),
+ ])
++# perf.effects=0 (the default): bloom, depth of field and screen blur cost the 3DS's GPU extra passes, so the director stays
++# in its "no effect" state whatever the game asks for.
++adapt("src/Game/Screen/ImageEffectDirector.cpp", "Game/Screen/ImageEffectDirector.cpp", [
++    ("void ImageEffectDirector::setState(ImageEffectState* pState) {\n",
++     "extern \"C\" int smgPerfEffects();\n\n"
++     "void ImageEffectDirector::setState(ImageEffectState* pState) {\n"
++     "    if (!smgPerfEffects()) {\n        pState = mStateNull;\n    }\n\n", 1),
++])
+ # The HOME Button Menu never opens here (source/compat/HomeButtonMenu.cpp); its adjust still follows the screen.
+ adapt("src/Game/Screen/HomeButtonLayout.cpp", "Game/Screen/HomeButtonLayout.cpp", [
+     ("    mHomeButtonInfo->adjust.x = 832.0f / 608.0f;", "    mHomeButtonInfo->adjust.x = static_cast< f32 >(MR::getScreenWidth()) / 608.0f;", 1),
