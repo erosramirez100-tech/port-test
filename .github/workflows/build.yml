@@ -1,0 +1,65 @@
+name: Build speed test
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm@sha256:116afba8df8453961de2936ffab20dd441edf4d682856c1ec8b0e53d7ed0bbf5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kit
+      - name: Get the port and apply the patch
+        run: |
+          git clone https://github.com/cmyksoda/SMG-3DS.git port
+          cd port
+          git checkout 0842a2f0d521c58fc44dc98f74d0494648e7d0f5
+          git submodule update --init
+          git apply ../kit/speed.patch
+      - name: Build
+        run: |
+          cmake -S port -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$PWD/port/tools/3ds-toolchain.cmake" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target mario_probe
+      - name: Get the packaging tools
+        shell: bash
+        run: |
+          apt-get update && apt-get install -y build-essential zip
+          git clone https://github.com/3DSGuy/Project_CTR.git
+          git -C Project_CTR checkout d52c2b0e788c2d085763d7c5dcc4b2edd9ffb7d8
+          make -C Project_CTR/makerom deps
+          make -C Project_CTR/makerom
+          git clone https://github.com/diasurgical/bannertool.git
+          git -C bannertool checkout 16d8c5a0ce02a5e06e64ab42275132fca57c04a2
+          git -C bannertool submodule update --init
+          make -C bannertool
+      - name: Make the .cia
+        shell: bash
+        run: |
+          BANNERTOOL="$PWD/bannertool/output/linux-x86_64/bannertool"
+          MAKEROM="$PWD/Project_CTR/makerom/bin/makerom"
+          ELF="$(ls "$PWD"/build/*probe.elf)"
+          mkdir -p cia
+          python3 - <<'PY'
+          import os, shutil, struct, wave, zlib
+          def plain_png(path, w, h):  # a plain colour gradient, used when the repository has no picture of its own
+              rows = b''.join(b'\0' + bytes(v for x in range(w) for v in (30, 90 + 120 * y // h, 200 - 90 * x // w)) for y in range(h))
+              chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+              with open(path, 'wb') as f:
+                  f.write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+                          + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+          for name, w, h in (('icon.png', 48, 48), ('banner.png', 256, 128)):
+              if os.path.exists('kit/' + name):
+                  shutil.copy('kit/' + name, 'cia/' + name)
+              else:
+                  plain_png('cia/' + name, w, h)
+          with wave.open('cia/silent.wav', 'wb') as f:
+              f.setnchannels(2); f.setsampwidth(2); f.setframerate(32000); f.writeframes(bytes(32000 * 4))
+          PY
+          "$BANNERTOOL" makesmdh -s "3DS port test" -l "Speed test build" -p "homebrew" -i cia/icon.png -f visible,allow3d,recordusage,new3ds -o cia/icon.icn
+          "$BANNERTOOL" makebanner -i cia/banner.png -a cia/silent.wav -o cia/banner.bnr
+          "$MAKEROM" -f cia -o cia/port-test.cia -rsf kit/app.rsf -target t -elf "$ELF" -icon cia/icon.icn -banner cia/banner.bnr -exefslogo -major 0 -minor 1 -micro 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mario_probe
+          path: |
+            build/*.3dsx
+            cia/port-test.cia
